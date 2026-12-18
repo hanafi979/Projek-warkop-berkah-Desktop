@@ -1,0 +1,709 @@
+package com.warkop.desktop;
+
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.GridLayout;
+import java.math.BigDecimal;
+import java.text.NumberFormat;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JComboBox;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JSpinner;
+import javax.swing.JTable;
+import javax.swing.JTextField;
+import javax.swing.SpinnerNumberModel;
+import javax.swing.SwingConstants;
+import javax.swing.SwingUtilities;
+import javax.swing.event.ListSelectionEvent;
+import javax.swing.table.DefaultTableModel;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+
+public class PenjualanPanel extends JPanel {
+
+    private static final Color TEXT = UiTheme.TEXT;
+    private static final Color MUTED = UiTheme.MUTED;
+    private static final Color BLUE = UiTheme.PRIMARY;
+    private final ApiClient apiClient;
+    private final Function<String, Boolean> qrisConfirmation;
+    private final Consumer<String> successNotifier;
+    private final DefaultTableModel productModel = new DefaultTableModel(
+            new Object[]{"ID", "Nama Produk", "Harga", "Stok"}, 0) {
+        @Override public boolean isCellEditable(int row, int column) { return false; }
+    };
+    private final DefaultTableModel cartModel = new DefaultTableModel(
+            new Object[]{"ID", "Nama Produk", "Harga Satuan", "Kuantitas", "Subtotal"}, 0) {
+        @Override public boolean isCellEditable(int row, int column) { return false; }
+    };
+    private final JTable productTable = new JTable(productModel);
+    private final JTable cartTable = new JTable(cartModel);
+    private final JPanel menuGrid = new JPanel(UiTheme.responsiveGrid(170, 12, 12, 3));
+    private final JTextField menuSearch = new JTextField();
+    private final JComboBox<String> categoryFilter = new JComboBox<>();
+    private final JLabel catalogFeedback = new JLabel(" ");
+    private final JComboBox<String> saleProcess = new JComboBox<>(new String[]{"Bayar Sekarang", "Bayar Belakangan"});
+    private final JComboBox<String> paymentMethod = new JComboBox<>(new String[]{"Tunai", "QRIS"});
+    private final JSpinner quantitySpinner = new JSpinner(new SpinnerNumberModel(1, 1, 1, 1));
+    private final JLabel totalLabel = new JLabel("Rp0");
+    private final JLabel feedback = new JLabel(" ");
+    private final JLabel paymentLabel = new JLabel("Metode pembayaran:");
+    private final JButton addButton = UiTheme.button("Tambah ke Keranjang", UiTheme.PRIMARY, Color.WHITE);
+    private final JButton checkoutButton = UiTheme.button("Simpan Transaksi", UiTheme.COFFEE, Color.WHITE);
+    private final JButton removeCartButton = UiTheme.button("Hapus Item", UiTheme.ACCENT_SOFT, UiTheme.TEXT);
+    private List<Map<String, Object>> products = new ArrayList<>();
+    private final Map<Integer, Integer> cart = new LinkedHashMap<>();
+    private final NumberFormat currency = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("id-ID"));
+    private boolean saleInProgress;
+    private boolean productsLoading;
+    private boolean productLoadFailed;
+
+    public PenjualanPanel(ApiClient apiClient) {
+        this(apiClient, null, null);
+    }
+
+    PenjualanPanel(ApiClient apiClient, Function<String, Boolean> qrisConfirmation,
+            Consumer<String> successNotifier) {
+        this.apiClient = apiClient;
+        this.qrisConfirmation = qrisConfirmation == null ? this::confirmQrisPayment : qrisConfirmation;
+        this.successNotifier = successNotifier == null ? this::showSaleSuccess : successNotifier;
+        currency.setMaximumFractionDigits(0);
+        setLayout(new BorderLayout(0, 18));
+        setOpaque(false);
+        add(buildHeader(), BorderLayout.NORTH);
+        JScrollPane workspaceScroll = new JScrollPane(buildWorkspace());
+        workspaceScroll.setBorder(BorderFactory.createEmptyBorder());
+        workspaceScroll.setOpaque(false);
+        workspaceScroll.getViewport().setOpaque(false);
+        workspaceScroll.getVerticalScrollBar().setUnitIncrement(20);
+        workspaceScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        add(workspaceScroll, BorderLayout.CENTER);
+        saleProcess.addActionListener(event -> updatePaymentControls());
+        menuSearch.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent event) { renderMenuCards(); }
+            @Override public void removeUpdate(DocumentEvent event) { renderMenuCards(); }
+            @Override public void changedUpdate(DocumentEvent event) { renderMenuCards(); }
+        });
+        categoryFilter.addActionListener(event -> renderMenuCards());
+        updatePaymentControls();
+        loadProducts();
+    }
+
+    private JPanel buildHeader() {
+        JPanel header = new JPanel(new BorderLayout(0, 6));
+        header.setOpaque(false);
+        JLabel title = new JLabel("Penjualan / Kasir");
+        UiTheme.stylePageTitle(title);
+        JLabel subtitle = new JLabel("Pilih produk, susun keranjang, lalu simpan transaksi.");
+        UiTheme.stylePageSubtitle(subtitle);
+        header.add(title, BorderLayout.NORTH);
+        header.add(subtitle, BorderLayout.CENTER);
+        return header;
+    }
+
+    private JPanel buildWorkspace() {
+        JPanel workspace = UiTheme.responsiveScrollablePanel(UiTheme.responsiveGrid(380, 16, 16, 2));
+        workspace.setOpaque(false);
+        workspace.add(buildProductCard());
+        workspace.add(buildCartCard());
+        return workspace;
+    }
+
+    private JPanel buildProductCard() {
+        JPanel card = cardPanel();
+        JPanel heading = new JPanel(new BorderLayout(0, 10));
+        heading.setOpaque(false);
+        JPanel headingRow = new JPanel(new BorderLayout());
+        headingRow.setOpaque(false);
+        JLabel label = sectionLabel("Pilih Menu");
+        JButton refresh = button("Refresh Produk", Color.WHITE, TEXT);
+        refresh.addActionListener(event -> loadProducts());
+        headingRow.add(label, BorderLayout.WEST);
+        headingRow.add(refresh, BorderLayout.EAST);
+        JPanel filters = new JPanel(new BorderLayout(8, 0));
+        filters.setOpaque(false);
+        menuSearch.setToolTipText("Cari nama menu");
+        menuSearch.putClientProperty("JTextField.placeholderText", "Cari menu…");
+        UiTheme.styleInput(menuSearch);
+        categoryFilter.setBackground(UiTheme.CARD);
+        categoryFilter.setForeground(TEXT);
+        UiTheme.styleInput(categoryFilter);
+        filters.add(menuSearch, BorderLayout.CENTER);
+        filters.add(categoryFilter, BorderLayout.EAST);
+        catalogFeedback.setForeground(MUTED);
+        catalogFeedback.setFont(UiTheme.feedbackFont());
+        JPanel filterStack = new JPanel(new BorderLayout(0, 6));
+        filterStack.setOpaque(false);
+        filterStack.add(filters, BorderLayout.NORTH);
+        filterStack.add(catalogFeedback, BorderLayout.SOUTH);
+        heading.add(headingRow, BorderLayout.NORTH);
+        heading.add(filterStack, BorderLayout.CENTER);
+        styleTable(productTable);
+        productTable.getSelectionModel().addListSelectionListener(this::productSelectionChanged);
+        productTable.setVisible(false);
+        menuGrid.setOpaque(false);
+        JScrollPane scroll = new JScrollPane(menuGrid);
+        scroll.setBorder(BorderFactory.createLineBorder(UiTheme.BORDER));
+        scroll.getViewport().setBackground(UiTheme.BACKGROUND);
+        scroll.getVerticalScrollBar().setUnitIncrement(18);
+        scroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        JPanel selector = new JPanel(new FlowLayout(FlowLayout.LEFT, 7, 0));
+        selector.setOpaque(false);
+        JLabel qtyLabel = new JLabel("Jumlah:");
+        qtyLabel.setForeground(TEXT);
+        quantitySpinner.setPreferredSize(new Dimension(78, 36));
+        addButton.addActionListener(event -> addSelectedProduct());
+        addButton.setText("Tambahkan ke Keranjang");
+        selector.add(qtyLabel);
+        selector.add(quantitySpinner);
+        selector.add(addButton);
+        card.add(heading, BorderLayout.NORTH);
+        card.add(scroll, BorderLayout.CENTER);
+        card.add(selector, BorderLayout.SOUTH);
+        card.setPreferredSize(new Dimension(500, 520));
+        return card;
+    }
+
+    private JPanel buildCartCard() {
+        JPanel card = cardPanel();
+        JPanel heading = new JPanel(new BorderLayout(0, 10));
+        heading.setOpaque(false);
+        JLabel label = sectionLabel("Keranjang Belanja");
+        JPanel cashierRow = new JPanel(new BorderLayout(8, 0));
+        cashierRow.setOpaque(false);
+        JLabel cashierLabel = new JLabel("Kasir:");
+        cashierLabel.setForeground(TEXT);
+        String cashierName = apiClient.sessionManager().namaPegawai();
+        JLabel cashierNameLabel = new JLabel(cashierName == null || cashierName.isBlank()
+                ? "Pengguna login" : cashierName);
+        cashierNameLabel.setForeground(TEXT);
+        cashierNameLabel.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        cashierRow.add(cashierLabel, BorderLayout.WEST);
+        cashierRow.add(cashierNameLabel, BorderLayout.CENTER);
+        heading.add(label, BorderLayout.NORTH);
+        heading.add(cashierRow, BorderLayout.CENTER);
+        styleTable(cartTable);
+        JScrollPane scroll = new JScrollPane(cartTable);
+        scroll.setBorder(BorderFactory.createLineBorder(UiTheme.BORDER));
+
+        JPanel summary = new JPanel(new BorderLayout(0, 12));
+        summary.setOpaque(false);
+        JPanel rowActions = new JPanel(new BorderLayout());
+        rowActions.setOpaque(false);
+        removeCartButton.addActionListener(event -> removeSelectedItem());
+        rowActions.add(removeCartButton, BorderLayout.WEST);
+        JPanel totalRow = new JPanel(new BorderLayout());
+        totalRow.setOpaque(false);
+        JLabel totalTitle = new JLabel("Total sementara");
+        totalTitle.setForeground(MUTED);
+        totalLabel.setFont(new Font("Segoe UI", Font.BOLD, 23));
+        totalLabel.setForeground(TEXT);
+        totalLabel.setHorizontalAlignment(SwingConstants.RIGHT);
+        totalRow.add(totalTitle, BorderLayout.WEST);
+        totalRow.add(totalLabel, BorderLayout.EAST);
+        JPanel processRow = new JPanel(new GridLayout(0, 1, 0, 4));
+        processRow.setOpaque(false);
+        JLabel processLabel = new JLabel("Proses pembayaran:");
+        processLabel.setForeground(TEXT);
+        saleProcess.setForeground(TEXT);
+        saleProcess.setBackground(Color.WHITE);
+        UiTheme.styleInput(saleProcess);
+        processRow.add(processLabel);
+        processRow.add(saleProcess);
+        JPanel paymentRow = new JPanel(new GridLayout(0, 1, 0, 4));
+        paymentRow.setOpaque(false);
+        paymentLabel.setForeground(TEXT);
+        paymentMethod.setForeground(TEXT);
+        paymentMethod.setBackground(Color.WHITE);
+        UiTheme.styleInput(paymentMethod);
+        paymentRow.add(paymentLabel);
+        paymentRow.add(paymentMethod);
+        JPanel checkout = new JPanel(new BorderLayout(0, 6));
+        checkout.setOpaque(false);
+        checkoutButton.addActionListener(event -> submitSale());
+        feedback.setForeground(MUTED);
+        feedback.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        checkout.add(checkoutButton, BorderLayout.NORTH);
+        checkout.add(feedback, BorderLayout.CENTER);
+        JPanel summaryStack = new JPanel(new GridLayout(0, 1, 0, 9));
+        summaryStack.setOpaque(false);
+        summaryStack.add(totalRow);
+        summaryStack.add(processRow);
+        summaryStack.add(paymentRow);
+        summaryStack.add(checkout);
+        summary.add(rowActions, BorderLayout.NORTH);
+        summary.add(summaryStack, BorderLayout.CENTER);
+        card.add(heading, BorderLayout.NORTH);
+        card.add(scroll, BorderLayout.CENTER);
+        card.add(summary, BorderLayout.SOUTH);
+        card.setPreferredSize(new Dimension(430, 520));
+        return card;
+    }
+
+    private JPanel cardPanel() {
+        JPanel card = new JPanel(new BorderLayout(0, 12));
+        card.setBackground(Color.WHITE);
+        card.setBorder(UiTheme.cardBorder());
+        return card;
+    }
+
+    private JLabel sectionLabel(String text) {
+        JLabel label = new JLabel(text);
+        UiTheme.styleSectionTitle(label);
+        return label;
+    }
+
+    private JButton button(String text, Color background, Color foreground) {
+        return UiTheme.button(text, background, foreground);
+    }
+
+    private void styleTable(JTable table) {
+        UiTheme.styleTable(table);
+    }
+
+    private void updatePaymentControls() {
+        boolean payNow = "Bayar Sekarang".equals(saleProcess.getSelectedItem());
+        paymentLabel.setEnabled(payNow && !saleInProgress);
+        paymentMethod.setEnabled(payNow && !saleInProgress);
+    }
+
+    private void setSaleInProgress(boolean inProgress) {
+        saleInProgress = inProgress;
+        checkoutButton.setEnabled(!saleInProgress && !cart.isEmpty());
+        removeCartButton.setEnabled(!saleInProgress);
+        if (saleInProgress) addButton.setEnabled(false);
+        else {
+            Map<String, Object> selected = selectedProduct();
+            addButton.setEnabled(selected != null && Boolean.TRUE.equals(selected.get("aktif"))
+                    && number(selected.get("stok")) > 0);
+        }
+        quantitySpinner.setEnabled(!saleInProgress);
+        saleProcess.setEnabled(!saleInProgress);
+        updatePaymentControls();
+    }
+
+    private CompletableFuture<Void> loadProducts() {
+        return loadProducts(false);
+    }
+
+    private CompletableFuture<Void> loadProducts(boolean automatic) {
+        if (productsLoading) return CompletableFuture.completedFuture(null);
+        productsLoading = true;
+        Object selectedId = selectedProductId();
+        feedback.setText("Memuat data produk…");
+        catalogFeedback.setText("Memuat katalog menu dari API…");
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        apiClient.getProduk().whenComplete((items, error) -> SwingUtilities.invokeLater(() -> {
+            if (error != null) {
+                productLoadFailed = true;
+                catalogFeedback.setText("Menu gagal dimuat. Periksa koneksi API lalu refresh.");
+                catalogFeedback.setForeground(UiTheme.DANGER);
+                if (automatic) {
+                    feedback.setText("Gagal memuat produk: " + errorMessage(error));
+                    feedback.setForeground(UiTheme.DANGER);
+                } else showApiError("Gagal memuat produk", error);
+            } else if (automatic && (!cart.isEmpty() || saleInProgress)) {
+                // The cart may have become active while the asynchronous GET was in flight.
+            } else {
+                productLoadFailed = false;
+                products = items;
+                productModel.setRowCount(0);
+                for (Map<String, Object> product : products) {
+                    Object price = product.get("harga");
+                    productModel.addRow(new Object[]{product.get("idProduk"), product.get("namaProduk"),
+                        price == null ? "-" : currency.format(new BigDecimal(price.toString())), product.get("stok")});
+                }
+                refreshCategoryChoices();
+                renderMenuCards();
+                restoreProductSelection(selectedId);
+                updateAddButton();
+                feedback.setText(products.size() + " produk dimuat.");
+                feedback.setForeground(MUTED);
+            }
+            productsLoading = false;
+            if (error == null) completion.complete(null);
+            else completion.completeExceptionally(error);
+        }));
+        return completion;
+    }
+
+    boolean canAutoRefreshProducts() {
+        return !productsLoading && shouldAutoRefreshProducts(cart.isEmpty(), saleInProgress);
+    }
+
+    CompletableFuture<?> refreshProductsAutomatically() {
+        return canAutoRefreshProducts() ? loadProducts(true) : CompletableFuture.completedFuture(null);
+    }
+
+    static boolean shouldAutoRefreshProducts(boolean cartEmpty, boolean saleInProgress) {
+        return cartEmpty && !saleInProgress;
+    }
+
+    private Object selectedProductId() {
+        int selected = productTable.getSelectedRow();
+        if (selected < 0) return null;
+        int modelRow = productTable.convertRowIndexToModel(selected);
+        return modelRow >= 0 && modelRow < products.size() ? products.get(modelRow).get("idProduk") : null;
+    }
+
+    private void restoreProductSelection(Object id) {
+        if (id == null) return;
+        for (int row = 0; row < products.size(); row++) {
+            if (id.equals(products.get(row).get("idProduk"))) {
+                int viewRow = productTable.convertRowIndexToView(row);
+                if (viewRow >= 0) productTable.setRowSelectionInterval(viewRow, viewRow);
+                return;
+            }
+        }
+    }
+
+    private String errorMessage(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException)
+                && cause.getCause() != null) cause = cause.getCause();
+        return cause instanceof ApiClient.ApiException apiError
+                ? "HTTP " + apiError.getStatusCode() + ": " + apiError.getMessage()
+                : cause.getMessage() == null ? cause.toString() : cause.getMessage();
+    }
+
+    private void productSelectionChanged(ListSelectionEvent event) {
+        if (!event.getValueIsAdjusting()) {
+            updateAddButton();
+            renderMenuCards();
+        }
+    }
+
+    private void refreshCategoryChoices() {
+        Object selected = categoryFilter.getSelectedItem();
+        java.util.TreeSet<String> categories = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Map<String, Object> product : products) {
+            Object value = product.get("namaKategori");
+            if (value != null && !value.toString().isBlank()) categories.add(value.toString());
+        }
+        categoryFilter.removeAllItems();
+        categoryFilter.addItem("Semua kategori");
+        categories.forEach(categoryFilter::addItem);
+        if (selected != null) categoryFilter.setSelectedItem(selected);
+        if (categoryFilter.getSelectedIndex() < 0) categoryFilter.setSelectedIndex(0);
+    }
+
+    private void renderMenuCards() {
+        if (menuGrid == null) return;
+        menuGrid.removeAll();
+        String query = menuSearch.getText().trim().toLowerCase(Locale.ROOT);
+        Object selectedCategory = categoryFilter.getSelectedItem();
+        int visible = 0;
+        for (int modelRow = 0; modelRow < products.size(); modelRow++) {
+            Map<String, Object> product = products.get(modelRow);
+            String name = string(product.get("namaProduk"));
+            String category = string(product.get("namaKategori"));
+            if (!query.isEmpty() && !name.toLowerCase(Locale.ROOT).contains(query)) continue;
+            if (selectedCategory != null && !"Semua kategori".equals(selectedCategory)
+                    && !selectedCategory.toString().equalsIgnoreCase(category)) continue;
+            visible++;
+            int row = modelRow;
+            boolean available = Boolean.TRUE.equals(product.get("aktif")) && number(product.get("stok")) > 0;
+            JPanel productCard = new JPanel(new BorderLayout(0, 9));
+            productCard.setBackground(UiTheme.CARD);
+            productCard.setBorder(BorderFactory.createCompoundBorder(UiTheme.innerCardBorder(),
+                    BorderFactory.createEmptyBorder(8, 10, 8, 10)));
+            JPanel cardText = new JPanel(new BorderLayout(0, 5));
+            cardText.setOpaque(false);
+            JLabel productName = new JLabel(name);
+            productName.setForeground(TEXT);
+            productName.setFont(new Font("Segoe UI", Font.BOLD, 14));
+            productName.setToolTipText(name);
+            JLabel meta = new JLabel(category.isBlank() ? "Menu" : category);
+            meta.setForeground(MUTED);
+            meta.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+            cardText.add(productName, BorderLayout.NORTH);
+            cardText.add(meta, BorderLayout.SOUTH);
+            JLabel price = new JLabel(product.get("harga") == null ? "-"
+                    : currency.format(new BigDecimal(product.get("harga").toString())));
+            price.setForeground(UiTheme.PRIMARY);
+            price.setFont(new Font("Segoe UI", Font.BOLD, 15));
+            JLabel stock = new JLabel(available ? "Stok " + number(product.get("stok"))
+                    : Boolean.TRUE.equals(product.get("aktif")) ? "Stok habis" : "Nonaktif");
+            stock.setForeground(available ? UiTheme.SUCCESS : UiTheme.DANGER);
+            stock.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+            JPanel lower = new JPanel(new BorderLayout(5, 0));
+            lower.setOpaque(false);
+            JPanel priceStack = new JPanel(new java.awt.GridLayout(0, 1, 0, 3));
+            priceStack.setOpaque(false);
+            priceStack.add(price);
+            priceStack.add(stock);
+            JButton add = UiTheme.button(available ? "Tambah" : "Habis",
+                    available ? UiTheme.PRIMARY : UiTheme.SURFACE_MUTED,
+                    available ? Color.WHITE : UiTheme.MUTED);
+            add.setEnabled(available);
+            add.addActionListener(event -> {
+                productTable.setRowSelectionInterval(row, row);
+                quantitySpinner.setValue(1);
+                addSelectedProduct();
+            });
+            lower.add(priceStack, BorderLayout.CENTER);
+            lower.add(add, BorderLayout.EAST);
+            productCard.add(cardText, BorderLayout.NORTH);
+            productCard.add(lower, BorderLayout.SOUTH);
+            productCard.setPreferredSize(new Dimension(190, 125));
+            menuGrid.add(productCard);
+        }
+        catalogFeedback.setText(productLoadFailed ? "Menu gagal dimuat. Periksa koneksi API lalu refresh."
+                : products.isEmpty() ? (productsLoading ? "Memuat menu dari server…" : "Belum ada menu tersedia.")
+                : visible == 0 ? "Menu tidak ditemukan. Coba kata kunci atau kategori lain."
+                : visible + " menu ditampilkan dari data server.");
+        catalogFeedback.setForeground(productLoadFailed ? UiTheme.DANGER : MUTED);
+        menuGrid.revalidate();
+        menuGrid.repaint();
+    }
+
+    private void updateAddButton() {
+        Map<String, Object> selected = selectedProduct();
+        boolean available = selected != null && Boolean.TRUE.equals(selected.get("aktif"))
+                && number(selected.get("stok")) > 0;
+        addButton.setEnabled(available && !saleInProgress);
+        if (selected == null) quantitySpinner.setModel(new SpinnerNumberModel(1, 1, 1, 1));
+        else {
+            int stock = Math.max(1, number(selected.get("stok")));
+            quantitySpinner.setModel(new SpinnerNumberModel(1, 1, stock, 1));
+            if (!Boolean.TRUE.equals(selected.get("aktif"))) feedback.setText("Produk nonaktif tidak dapat ditambahkan.");
+            else if (number(selected.get("stok")) == 0) feedback.setText("Stok produk habis.");
+        }
+    }
+
+    private Map<String, Object> selectedProduct() {
+        int selected = productTable.getSelectedRow();
+        if (selected < 0) return null;
+        return products.get(productTable.convertRowIndexToModel(selected));
+    }
+
+    private void addSelectedProduct() {
+        if (saleInProgress) return;
+        Map<String, Object> product = selectedProduct();
+        if (product == null) return;
+        if (!Boolean.TRUE.equals(product.get("aktif"))) {
+            showError("Produk nonaktif tidak dapat ditambahkan ke keranjang.");
+            return;
+        }
+        int stock = number(product.get("stok"));
+        if (stock <= 0) {
+            showError("Produk ini sedang kehabisan stok.");
+            return;
+        }
+        int id = number(product.get("idProduk"));
+        int requested = (Integer) quantitySpinner.getValue();
+        int alreadyInCart = cart.getOrDefault(id, 0);
+        if (alreadyInCart + requested > stock) {
+            showError("Kuantitas melebihi stok yang tersedia (" + stock + ").");
+            return;
+        }
+        cart.put(id, alreadyInCart + requested);
+        renderCart();
+        feedback.setText("Produk ditambahkan ke keranjang.");
+        feedback.setForeground(UiTheme.SUCCESS);
+    }
+
+    private void removeSelectedItem() {
+        if (saleInProgress) return;
+        int selected = cartTable.getSelectedRow();
+        if (selected < 0) {
+            showError("Pilih item keranjang yang akan dihapus.");
+            return;
+        }
+        int modelRow = cartTable.convertRowIndexToModel(selected);
+        int id = number(cartModel.getValueAt(modelRow, 0));
+        cart.remove(id);
+        renderCart();
+    }
+
+    private void renderCart() {
+        cartModel.setRowCount(0);
+        BigDecimal total = BigDecimal.ZERO;
+        for (Map.Entry<Integer, Integer> entry : cart.entrySet()) {
+            Map<String, Object> product = productById(entry.getKey());
+            if (product == null) continue;
+            BigDecimal price = new BigDecimal(product.get("harga").toString());
+            BigDecimal subtotal = price.multiply(BigDecimal.valueOf(entry.getValue()));
+            total = total.add(subtotal);
+            cartModel.addRow(new Object[]{entry.getKey(), product.get("namaProduk"), currency.format(price),
+                entry.getValue(), currency.format(subtotal)});
+        }
+        totalLabel.setText(currency.format(total));
+        checkoutButton.setEnabled(!saleInProgress && !cart.isEmpty());
+    }
+
+    private void submitSale() {
+        if (saleInProgress) return;
+        if (cart.isEmpty()) {
+            showError("Keranjang masih kosong.");
+            return;
+        }
+        boolean pending = "Bayar Belakangan".equals(saleProcess.getSelectedItem());
+        String method = pending ? null : String.valueOf(paymentMethod.getSelectedItem());
+        if (!pending && "QRIS".equals(method)) {
+            String instruction = "Pelanggan harus membayar melalui QRIS statis milik warkop. "
+                    + "Kasir wajib memeriksa bukti dan memastikan dana benar-benar diterima. "
+                    + "Screenshot bukan verifikasi otomatis. Lanjutkan checkout QRIS?";
+            if (!Boolean.TRUE.equals(qrisConfirmation.apply(instruction))) return;
+        }
+
+        Map<String, Object> request = buildSaleRequest(!pending, method);
+        if (request == null) return;
+        setSaleInProgress(true);
+        feedback.setText(pending ? "Membuat pesanan tertunda…" : "Menyimpan transaksi…");
+        feedback.setForeground(MUTED);
+        var operation = pending ? apiClient.buatPenjualanTertunda(request) : apiClient.simpanPenjualan(request);
+        operation.whenComplete((response, error) -> SwingUtilities.invokeLater(() -> {
+            if (error != null) {
+                handleSaleFailure(error, pending);
+                return;
+            }
+            completeSale(response, pending, method);
+        }));
+    }
+
+    private Map<String, Object> buildSaleRequest(boolean includeMethod, String method) {
+        List<Map<String, Object>> details = new ArrayList<>();
+        for (Map.Entry<Integer, Integer> entry : cart.entrySet()) {
+            int quantity = entry.getValue();
+            if (quantity <= 0) {
+                showError("Kuantitas produk harus lebih dari nol.");
+                return null;
+            }
+            Map<String, Object> product = productById(entry.getKey());
+            if (product == null || !Boolean.TRUE.equals(product.get("aktif"))) {
+                showError("Produk sudah tidak tersedia atau nonaktif. Muat ulang produk.");
+                return null;
+            }
+            if (quantity > number(product.get("stok"))) {
+                showError("Kuantitas " + product.get("namaProduk") + " melebihi stok yang tersedia.");
+                return null;
+            }
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("idProduk", entry.getKey());
+            detail.put("kuantitas", quantity);
+            details.add(detail);
+        }
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("idPegawai", apiClient.sessionManager().idPegawai());
+        if (includeMethod) request.put("metode", method);
+        request.put("detail", details);
+        return request;
+    }
+
+    private void completeSale(Map<String, Object> response, boolean pending, String method) {
+        Object id = response == null ? null : response.get("idPenjualan");
+        Object total = response == null ? null : response.get("total");
+        BigDecimal finalTotal = total == null ? BigDecimal.ZERO : new BigDecimal(total.toString());
+        cart.clear();
+        setSaleInProgress(false);
+        renderCart();
+        loadProducts();
+        successNotifier.accept(successMessage(id, finalTotal, pending, method));
+        feedback.setText(pending
+                ? "Pesanan #" + id + " menunggu pembayaran."
+                : "Transaksi #" + id + " berhasil disimpan.");
+        feedback.setForeground(UiTheme.SUCCESS);
+    }
+
+    private String successMessage(Object id, BigDecimal total, boolean pending, String method) {
+        String prefix = pending ? "WARUNG KOPI BERKAH\nPesanan tertunda berhasil dibuat."
+                : "WARUNG KOPI BERKAH\nTransaksi berhasil.";
+        String payment = pending ? "Menunggu pembayaran" : "Metode: " + method;
+        return prefix + "\nID Penjualan: " + id + "\n" + payment
+                + "\nTotal pembayaran: " + currency.format(total);
+    }
+
+    private void handleSaleFailure(Throwable error, boolean pending) {
+        setSaleInProgress(false);
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException)
+                && cause.getCause() != null) cause = cause.getCause();
+
+        if (cause instanceof ApiClient.ApiException apiError) {
+            int status = apiError.getStatusCode();
+            if (status == 400) {
+                setFeedback("Validasi transaksi gagal (HTTP 400): " + apiError.getMessage(), UiTheme.DANGER);
+            } else if (status == 403) {
+                setFeedback("Anda tidak memiliki akses untuk membuat transaksi (HTTP 403): "
+                        + apiError.getMessage(), UiTheme.DANGER);
+            } else if (status == 409) {
+                setFeedback("Stok atau status pesanan berubah (HTTP 409). Keranjang dipertahankan; "
+                        + "periksa Riwayat Transaksi atau Pesanan Belum Dibayar sebelum mencoba lagi. "
+                        + apiError.getMessage(), UiTheme.DANGER);
+            } else if (status >= 500) {
+                setUnknownResult(pending);
+            } else {
+                setFeedback("Transaksi gagal (HTTP " + status + "): " + apiError.getMessage(), UiTheme.DANGER);
+            }
+            return;
+        }
+        setUnknownResult(pending);
+    }
+
+    private void setUnknownResult(boolean pending) {
+        String destination = pending ? "Pesanan Belum Dibayar" : "Riwayat Transaksi";
+        setFeedback("Koneksi terputus dan hasil POST belum diketahui. Keranjang dipertahankan; "
+                + "periksa " + destination + " sebelum melakukan tindakan berikutnya. "
+                + "Aplikasi tidak mengirim ulang transaksi otomatis.", UiTheme.DANGER);
+    }
+
+    private Boolean confirmQrisPayment(String instruction) {
+        return JOptionPane.showConfirmDialog(this, instruction, "Konfirmasi Pembayaran QRIS",
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) == JOptionPane.YES_OPTION;
+    }
+
+    private void showSaleSuccess(String message) {
+        JOptionPane.showMessageDialog(this, message, "Warung Kopi Berkah • Transaksi", JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    private Map<String, Object> productById(int id) {
+        for (Map<String, Object> product : products) {
+            if (number(product.get("idProduk")) == id) return product;
+        }
+        return null;
+    }
+
+    private void showApiError(String title, Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException) && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        String message = cause instanceof ApiClient.ApiException apiError
+                ? "HTTP " + apiError.getStatusCode() + ": " + apiError.getMessage()
+                : cause.getMessage() == null ? cause.toString() : cause.getMessage();
+        feedback.setText(title + ": " + message);
+        feedback.setForeground(UiTheme.DANGER);
+        JOptionPane.showMessageDialog(this, message, title, JOptionPane.ERROR_MESSAGE);
+    }
+
+    private void showError(String message) {
+        feedback.setText(message);
+        feedback.setForeground(UiTheme.DANGER);
+        JOptionPane.showMessageDialog(this, message, "Validasi transaksi", JOptionPane.WARNING_MESSAGE);
+    }
+
+    private void setFeedback(String message, Color color) {
+        feedback.setText(message);
+        feedback.setForeground(color);
+    }
+
+    private String string(Object value) { return value == null ? "" : value.toString(); }
+    private int number(Object value) { return value instanceof Number n ? n.intValue() : Integer.parseInt(value.toString()); }
+
+}
